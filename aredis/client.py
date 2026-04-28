@@ -433,9 +433,11 @@ class StrictRedisCluster(StrictRedis, *cluster_mixins):
         try_random_node = False
         slot = self._determine_slot(*args)
         ttl = int(self.RedisClusterRequestTTL)
+        max_delay = 1.0  # 最大延迟 1 秒
 
         while ttl > 0:
             ttl -= 1
+            attempt = self.RedisClusterRequestTTL - ttl - 1
 
             if asking:
                 node = self.connection_pool.nodes.nodes[redirect_addr]
@@ -464,8 +466,10 @@ class StrictRedisCluster(StrictRedis, *cluster_mixins):
             except (ConnectionError, TimeoutError):
                 try_random_node = True
 
-                if ttl < self.RedisClusterRequestTTL / 2:
-                    await asyncio.sleep(0.1)
+                # 使用指数退避策略，避免网络抖动时的连接风暴
+                if attempt > 0:
+                    delay = min(self.retry_delay * (2 ** (attempt - 1)), max_delay)
+                    await asyncio.sleep(delay)
             except ClusterDownError as e:
                 self.connection_pool.disconnect()
                 self.connection_pool.reset()
@@ -483,8 +487,10 @@ class StrictRedisCluster(StrictRedis, *cluster_mixins):
                 node = self.connection_pool.nodes.set_node(e.host, e.port, server_type='master')
                 self.connection_pool.nodes.slots[e.slot_id][0] = node
             except TryAgainError as e:
-                if ttl < self.RedisClusterRequestTTL / 2:
-                    await asyncio.sleep(0.05)
+                # 使用指数退避策略
+                if attempt > 0:
+                    delay = min(self.retry_delay * (2 ** (attempt - 1)) / 2, max_delay)
+                    await asyncio.sleep(delay)
             except AskError as e:
                 redirect_addr, asking = "{0}:{1}".format(e.host, e.port), True
             finally:
@@ -495,28 +501,62 @@ class StrictRedisCluster(StrictRedis, *cluster_mixins):
     async def execute_command_on_nodes(self, nodes, *args, **kwargs):
         command = args[0]
         res = {}
+        max_delay = 1.0  # 最大延迟 1 秒
 
         for node in nodes:
-            connection = self.connection_pool.get_connection_by_node(node)
+            connection = None
+            last_exception = None
+            total_attempts = 1 + self.max_retries
 
-            # copy from redis-py
-            try:
-                await connection.send_command(*args)
-                res[node["name"]] = await self.parse_response(connection, command, **kwargs)
-            except CancelledError:
-                # do not retry when coroutine is cancelled
-                connection.disconnect()
-                raise
-            except (ConnectionError, TimeoutError) as e:
-                connection.disconnect()
+            for attempt in range(total_attempts):
+                try:
+                    # 每次重试获取新的连接
+                    if connection is not None:
+                        self.connection_pool.release(connection)
+                    connection = self.connection_pool.get_connection_by_node(node)
 
-                if not connection.retry_on_timeout and isinstance(e, TimeoutError):
+                    await connection.send_command(*args)
+                    res[node["name"]] = await self.parse_response(connection, command, **kwargs)
+                    break
+                except CancelledError:
+                    # do not retry when coroutine is cancelled
+                    if connection is not None:
+                        connection.disconnect()
+                        self.connection_pool.release(connection)
                     raise
+                except (ConnectionError, TimeoutError) as e:
+                    last_exception = e
+                    if connection is not None:
+                        connection.disconnect()
 
-                await connection.send_command(*args)
-                res[node["name"]] = await self.parse_response(connection, command, **kwargs)
-            finally:
+                    # 检查是否应该重试
+                    should_retry = True
+                    if connection is not None:
+                        if isinstance(e, TimeoutError) and not connection.retry_on_timeout:
+                            should_retry = False
+                    else:
+                        # 如果没有获取到连接，总是重试 ConnectionError
+                        should_retry = isinstance(e, ConnectionError)
+
+                    if not should_retry:
+                        if connection is not None:
+                            self.connection_pool.release(connection)
+                        raise
+
+                    # 如果是最后一次尝试，不再重试
+                    if attempt >= self.max_retries:
+                        if connection is not None:
+                            self.connection_pool.release(connection)
+                        raise
+
+                    # 指数退避
+                    delay = min(self.retry_delay * (2 ** attempt), max_delay)
+                    await asyncio.sleep(delay)
+
+            # 释放最后一个连接
+            if connection is not None:
                 self.connection_pool.release(connection)
+
         return self._merge_result(command, res, **kwargs)
 
     async def pipeline(self, transaction=None, shard_hint=None, watches=None):

@@ -100,28 +100,58 @@ class BasePipeline:
         MULTI is called.
         """
         command_name = args[0]
-        conn = self.connection
-        # if this is the first call, we need a connection
-        if not conn:
-            conn = self.connection_pool.get_connection()
-            self.connection = conn
-        try:
-            await conn.send_command(*args)
-            return await self.parse_response(conn, command_name, **options)
-        except (ConnectionError, TimeoutError) as e:
-            conn.disconnect()
-            if not conn.retry_on_timeout and isinstance(e, TimeoutError):
-                raise
-            # if we're not already watching, we can safely retry the command
+        last_exception = None
+
+        # 获取重试参数（从 StrictRedis 继承的属性）
+        max_retries = getattr(self, 'max_retries', 0)
+        retry_delay = getattr(self, 'retry_delay', 0.05)
+        max_delay = 1.0
+
+        total_attempts = 1 + max_retries
+
+        for attempt in range(total_attempts):
+            conn = self.connection
+            # if this is the first call or we need a new connection
+            if not conn:
+                conn = self.connection_pool.get_connection()
+                self.connection = conn
+
             try:
-                if not self.watching:
-                    await conn.send_command(*args)
-                    return await self.parse_response(conn, command_name, **options)
-            except ConnectionError:
-                # the retry failed so cleanup.
+                await conn.send_command(*args)
+                return await self.parse_response(conn, command_name, **options)
+            except (ConnectionError, TimeoutError) as e:
+                last_exception = e
                 conn.disconnect()
+
+                # 检查是否应该重试
+                should_retry = True
+                if isinstance(e, TimeoutError) and not conn.retry_on_timeout:
+                    should_retry = False
+                elif self.watching:
+                    # if we're watching, don't retry - watch state is lost
+                    should_retry = False
+
+                if not should_retry:
+                    # 如果是最后一次尝试或者不应该重试，清理并抛出
+                    if attempt >= max_retries:
+                        await self.reset()
+                    raise
+
+                # 如果是最后一次尝试，不再重试
+                if attempt >= max_retries:
+                    await self.reset()
+                    raise
+
+                # 清理连接，准备下一次重试
                 await self.reset()
-                raise
+
+                # 指数退避
+                delay = min(retry_delay * (2 ** attempt), max_delay)
+                await asyncio.sleep(delay)
+
+        # 理论上不应该到达这里
+        if last_exception:
+            raise last_exception
 
     def pipeline_execute_command(self, *args, **options):
         """
@@ -275,32 +305,66 @@ class BasePipeline:
         else:
             exec = self._execute_pipeline
 
-        conn = self.connection
-        if not conn:
-            conn = self.connection_pool.get_connection()
-            # assign to self.connection so reset() releases the connection
-            # back to the pool after we're done
-            self.connection = conn
+        # 获取重试参数（从 StrictRedis 继承的属性）
+        max_retries = getattr(self, 'max_retries', 0)
+        retry_delay = getattr(self, 'retry_delay', 0.05)
+        max_delay = 1.0
 
-        try:
-            return await exec(conn, stack, raise_on_error)
-        except (ConnectionError, TimeoutError, aredis.compat.CancelledError) as e:
-            conn.disconnect()
-            if not conn.retry_on_timeout and isinstance(e, TimeoutError):
+        total_attempts = 1 + max_retries
+        last_exception = None
+
+        for attempt in range(total_attempts):
+            conn = self.connection
+            if not conn:
+                conn = self.connection_pool.get_connection()
+                # assign to self.connection so reset() releases the connection
+                # back to the pool after we're done
+                self.connection = conn
+
+            try:
+                result = await exec(conn, stack, raise_on_error)
+                await self.reset()
+                return result
+            except aredis.compat.CancelledError:
+                conn.disconnect()
+                await self.reset()
                 raise
-            # if we were watching a variable, the watch is no longer valid
-            # since this connection has died. raise a WatchError, which
-            # indicates the user should retry his transaction. If this is more
-            # than a temporary failure, the WATCH that the user next issues
-            # will fail, propegating the real ConnectionError
-            if self.watching:
-                raise WatchError("A ConnectionError occured on while watching "
-                                 "one or more keys")
-            # otherwise, it's safe to retry since the transaction isn't
-            # predicated on any state
-            return await exec(conn, stack, raise_on_error)
-        finally:
+            except (ConnectionError, TimeoutError) as e:
+                last_exception = e
+                conn.disconnect()
+
+                # 检查是否应该重试
+                should_retry = True
+                if isinstance(e, TimeoutError) and not conn.retry_on_timeout:
+                    should_retry = False
+                elif self.watching:
+                    # if we were watching a variable, the watch is no longer valid
+                    # since this connection has died. raise a WatchError, which
+                    # indicates the user should retry his transaction.
+                    await self.reset()
+                    raise WatchError("A ConnectionError occured on while watching "
+                                     "one or more keys")
+
+                if not should_retry:
+                    await self.reset()
+                    raise
+
+                # 如果是最后一次尝试，不再重试
+                if attempt >= max_retries:
+                    await self.reset()
+                    raise
+
+                # 清理连接，准备下一次重试
+                await self.reset()
+
+                # 指数退避
+                delay = min(retry_delay * (2 ** attempt), max_delay)
+                await asyncio.sleep(delay)
+
+        # 理论上不应该到达这里
+        if last_exception:
             await self.reset()
+            raise last_exception
 
     async def watch(self, *names):
         """Watches the values at keys ``names``"""
@@ -736,7 +800,7 @@ class NodeCommands:
 
     async def read(self):
         connection = self.connection
-        for c in self.commands:
+        for idx, c in enumerate(self.commands):
 
             # if there is a result on this command, it means we ran into an exception
             # like a connection error. Trying to parse a response on a connection that
@@ -758,7 +822,11 @@ class NodeCommands:
                 except ExecAbortError:
                     raise
                 except (ConnectionError, TimeoutError) as e:
-                    for c in self.commands:
-                        c.result = e
+                    # 只设置剩余未读取命令的结果，避免覆盖已成功读取的结果
+                    for remaining_c in self.commands[idx:]:
+                        remaining_c.result = e
+                    # 断开连接，防止 socket 中残留未读数据导致下次读取错位
+                    connection.disconnect()
+                    break
                 except RedisError:
                     c.result = sys.exc_info()[1]

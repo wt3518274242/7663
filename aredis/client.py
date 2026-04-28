@@ -100,6 +100,8 @@ class StrictRedis(*mixins):
                  ssl_cert_reqs=None, ssl_ca_certs=None,
                  max_connections=None, retry_on_timeout=False,
                  max_idle_time=0, idle_check_interval=1,
+                 max_retries=0, retry_delay=0.05,
+                 connect_retry_attempts=0, connect_retry_delay=0.05,
                  loop=None, **kwargs):
         if not connection_pool:
             kwargs = {
@@ -113,6 +115,8 @@ class StrictRedis(*mixins):
                 'decode_responses': decode_responses,
                 'max_idle_time': max_idle_time,
                 'idle_check_interval': idle_check_interval,
+                'connect_retry_attempts': connect_retry_attempts,
+                'connect_retry_delay': connect_retry_delay,
                 'loop': loop
             }
             # based on input, setup appropriate connection args
@@ -135,6 +139,8 @@ class StrictRedis(*mixins):
             connection_pool = ConnectionPool(**kwargs)
         self.connection_pool = connection_pool
         self._use_lua_lock = None
+        self.max_retries = max_retries
+        self.retry_delay = retry_delay
 
         self.response_callbacks = self.__class__.RESPONSE_CALLBACKS.copy()
 
@@ -150,22 +156,64 @@ class StrictRedis(*mixins):
         """Executes a command and returns a parsed response"""
         pool = self.connection_pool
         command_name = args[0]
-        connection = pool.get_connection()
-        try:
-            await connection.send_command(*args)
-            return await self.parse_response(connection, command_name, **options)
-        except CancelledError:
-            # do not retry when coroutine is cancelled
-            connection.disconnect()
-            raise
-        except (ConnectionError, TimeoutError) as e:
-            connection.disconnect()
-            if not connection.retry_on_timeout and isinstance(e, TimeoutError):
+        connection = None
+        last_exception = None
+
+        # total attempts = 1 (initial) + max_retries
+        total_attempts = 1 + self.max_retries
+
+        for attempt in range(total_attempts):
+            try:
+                # get a fresh connection for each attempt (except first)
+                if connection is None:
+                    connection = pool.get_connection()
+                else:
+                    # release the failed connection and get a new one
+                    pool.release(connection)
+                    connection = pool.get_connection()
+
+                await connection.send_command(*args)
+                return await self.parse_response(connection, command_name, **options)
+            except CancelledError:
+                # do not retry when coroutine is cancelled
+                if connection is not None:
+                    connection.disconnect()
+                    pool.release(connection)
                 raise
-            await connection.send_command(*args)
-            return await self.parse_response(connection, command_name, **options)
-        finally:
+            except (ConnectionError, TimeoutError) as e:
+                last_exception = e
+
+                # check if we should retry based on connection settings
+                # only check retry_on_timeout if we have a valid connection
+                should_retry = True
+                if connection is not None:
+                    connection.disconnect()
+                    if isinstance(e, TimeoutError) and not connection.retry_on_timeout:
+                        should_retry = False
+                else:
+                    # if we never got a connection, it's a ConnectionError from get_connection
+                    # we should retry these
+                    should_retry = True
+
+                if not should_retry:
+                    if connection is not None:
+                        pool.release(connection)
+                    raise
+
+                # if this is the last attempt, don't sleep and re-raise
+                if attempt >= self.max_retries:
+                    if connection is not None:
+                        pool.release(connection)
+                    raise
+
+                # exponential backoff before next attempt
+                delay = self.retry_delay * (2 ** attempt)
+                await asyncio.sleep(delay)
+
+        # if we get here, all attempts failed (shouldn't reach here due to raise above)
+        if connection is not None:
             pool.release(connection)
+        raise last_exception
 
     async def parse_response(self, connection, command_name, **options):
         """Parses a response from the Redis server"""

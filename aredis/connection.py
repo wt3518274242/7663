@@ -367,6 +367,7 @@ class BaseConnection:
     def __init__(self, retry_on_timeout=False, stream_timeout=None,
                  parser_class=DefaultParser, reader_read_size=65535,
                  encoding='utf-8', decode_responses=False,
+                 connect_retry_attempts=0, connect_retry_delay=0.05,
                  *, loop=None):
         self._parser = parser_class(reader_read_size)
         self._stream_timeout = stream_timeout
@@ -384,6 +385,9 @@ class BaseConnection:
         # flag to show if a connection is waiting for response
         self.awaiting_response = False
         self.last_active_at = time.time()
+        # connection retry settings
+        self.connect_retry_attempts = connect_retry_attempts
+        self.connect_retry_delay = connect_retry_delay
 
     def __repr__(self):
         return self.description.format(**self._description_args)
@@ -411,21 +415,31 @@ class BaseConnection:
         return self._parser.can_read()
 
     async def connect(self):
-        try:
-            await self._connect()
-        except aredis.compat.CancelledError:
-            raise
-        except Exception as exc:
-            raise ConnectionError()
-        # run any user callbacks. right now the only internal callback
-        # is for pubsub channel/pattern resubscription
-        for callback in self._connect_callbacks:
-            task = callback(self)
-            # typing.Awaitable is not available in Python3.5
-            # so use inspect.isawaitable instead
-            # according to issue https://github.com/NoneGG/aredis/issues/77
-            if inspect.isawaitable(task):
-                await task
+        last_exception = None
+        for attempt in range(self.connect_retry_attempts + 1):
+            try:
+                await self._connect()
+                # run any user callbacks. right now the only internal callback
+                # is for pubsub channel/pattern resubscription
+                for callback in self._connect_callbacks:
+                    task = callback(self)
+                    # typing.Awaitable is not available in Python3.5
+                    # so use inspect.isawaitable instead
+                    # according to issue https://github.com/NoneGG/aredis/issues/77
+                    if inspect.isawaitable(task):
+                        await task
+                return
+            except aredis.compat.CancelledError:
+                raise
+            except Exception as exc:
+                last_exception = exc
+                # if this is the last attempt, don't sleep
+                if attempt < self.connect_retry_attempts:
+                    # exponential backoff: delay * 2^attempt
+                    delay = self.connect_retry_delay * (2 ** attempt)
+                    await asyncio.sleep(delay)
+        # if we get here, all attempts failed
+        raise ConnectionError() from last_exception
 
     async def _connect(self):
         raise NotImplementedError
